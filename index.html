@@ -78,6 +78,9 @@
   .card .body { flex: 1; min-width: 0; }
   .card .t { word-break: break-word; }
   .col[data-status="完成"] .card .t { text-decoration: line-through; color: var(--muted); }
+  .calmark { color: var(--ok); font-weight: 600; }
+  .calhint { margin: -4px 0 0; font-size: 13px; color: var(--muted); }
+  .calhint:empty { display: none; }
   .ddate { font-size: 14px; font-weight: 600; color: var(--text); margin-left: 6px; vertical-align: 1px; }
   .lbl { display: inline-block; font-size: 13px; font-weight: 600; letter-spacing: .3px;
     color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent);
@@ -152,6 +155,9 @@
   dialog input:focus, dialog textarea:focus, dialog select:focus { outline: none; border-color: var(--accent); }
   .grip:focus { outline: none; }
   .row { display: flex; gap: 10px; }
+  .row[hidden] { display: none; }
+  .row > label { min-width: 0; }
+  dialog .row input, dialog .row select { width: 100%; min-width: 0; }
   .row > * { flex: 1; }
   .actions { display: flex; gap: 8px; justify-content: flex-end; }
   .actions .danger { margin-right: auto; }
@@ -282,9 +288,13 @@
       <label>備註<textarea name="note"></textarea></label>
       <div class="row">
         <label>狀態<select name="status"></select></label>
-        <label id="dueField">截止日<input name="due" type="date"></label>
         <label id="dateField" hidden>日記日期<input name="date" type="date"></label>
       </div>
+      <div class="row" id="dueRow">
+        <label>截止日<input name="due" type="date"></label>
+        <label>時間（可不填）<input name="time" type="time"></label>
+      </div>
+      <p class="calhint" id="calHint"></p>
       <label>顏色<div class="swRow" id="editColors"></div></label>
       <div class="stamp" id="stamp"></div>
       <div class="actions">
@@ -316,7 +326,7 @@
   <div class="toast" id="toast"><span id="toastText"></span><button id="toastUndo">復原</button></div>
 
 <script>
-const APP_VERSION = '2026-11-25c';
+const APP_VERSION = '2026-12-30';
 const NEED_API = 4;   // 支援每日日記的資料窗口版本   // 每次更新畫面時改這個號碼
 const STATUSES = ['待辦', '完成', '每日日記', '資訊儲藏區'];
 const DIARY = '每日日記';
@@ -528,6 +538,23 @@ function noteApiVersion(v) {
   if (was && !apiOld()) setTimeout(flush, 0);   // 資料窗口更新了：把留著的日記送出
 }
 
+/* ---------- Google 日曆同步結果 ---------- */
+function applyCal(map) {
+  let changed = false;
+  Object.keys(map).forEach(id => {
+    const c = byId(id);
+    if (c && !!c.cal !== !!map[id]) { c.cal = !!map[id]; changed = true; }
+  });
+  if (changed && !dragging) render();
+}
+let calErrShown = false;
+function noteCalError(msg) {
+  console.warn('日曆同步失敗：', msg);
+  if (calErrShown) return;
+  calErrShown = true;
+  showToast('卡片已儲存，但日曆同步失敗：請在 Apps Script 執行一次 setup 並允許存取日曆');
+}
+
 /** 把待同步清單送到試算表 */
 function flush() {
   if (flushing) { flushAgain = true; return flushing; }
@@ -541,6 +568,8 @@ function flush() {
   flushing = (list.length ? api.save(list) : Promise.resolve({}))
     .then(r => {
       if (r && r.labels) applyLabels(r.labels);
+      if (r && r.cal) applyCal(r.cal);
+      if (r && r.calError) noteCalError(r.calError);
       Object.keys(snap).forEach(id => {
         const cur = outbox.saves[id];
         if (cur && JSON.stringify(cur) === snap[id]) delete outbox.saves[id];
@@ -712,7 +741,9 @@ function cardHtml(c) {
   let due = '';
   if (c.due) {
     const cls = c.status !== '完成' && c.due < t ? 'overdue' : (c.status !== '完成' && c.due === t ? 'today' : '');
-    due = `<span class="due ${cls}">📅 ${esc(c.due.slice(5).replace('-', '/'))}${cls === 'overdue' ? ' 逾期' : cls === 'today' ? ' 今天' : ''}</span>`;
+    due = `<span class="due ${cls}">📅 ${esc(c.due.slice(5).replace('-', '/'))}${c.time ? ' ' + esc(c.time) : ''}` +
+      `${cls === 'overdue' ? ' 逾期' : cls === 'today' ? ' 今天' : ''}</span>`;
+    if (c.cal) due += '<span class="calmark" title="已加入 Google 日曆">日曆✓</span>';
   }
   const note = c.note ? '<span>📝 備註</span>' : '';
   const ddate = c.status === DIARY && c.date ? `<span class="ddate">${esc(diaryDate(c.date))}</span>` : '';
@@ -870,10 +901,14 @@ const form = $('editForm');
 form.status.innerHTML = STATUSES.map(s => `<option>${s}</option>`).join('');
 /* 狀態是「每日日記」時顯示「日記日期」，其他顯示「截止日」 */
 function toggleDateField() {
-  const diary = form.status.value === DIARY;
-  $('dueField').hidden = diary;
+  const st = form.status.value;
+  const diary = st === DIARY;
+  $('dueRow').hidden = diary;
   $('dateField').hidden = !diary;
+  $('calHint').textContent = (st === '待辦' || st === '完成')
+    ? '有截止日的待辦會同步到 Google 日曆；只填日期是全天事件，填了時間是 1 小時事件。' : '';
 }
+form.due.addEventListener('input', toggleDateField);
 form.status.addEventListener('change', toggleDateField);
 
 function openEdit(id) {
@@ -885,6 +920,7 @@ function openEdit(id) {
   form.status.value = c.status;
   form.due.value = c.due || '';
   form.date.value = c.date || today();
+  form.time.value = c.time || '';
   toggleDateField();
   $('editColors').innerHTML = swatches(c.color || '');
   const parts = [];
@@ -907,7 +943,10 @@ form.addEventListener('submit', e => {
   c.title = form.title.value.trim() || c.title;
   c.note = form.note.value;
   if (c.status === DIARY) c.date = form.date.value || c.date || today();
-  else c.due = form.due.value;
+  else {
+    c.time = form.time.value || '';
+    c.due = form.due.value || (c.time ? today() : '');   // 只填時間時，日期當作今天
+  }
   const on = $('editColors').querySelector('.sw.on');
   c.color = on ? on.dataset.color : '';
   dlg.close();
